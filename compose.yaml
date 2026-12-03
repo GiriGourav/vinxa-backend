@@ -1,0 +1,10 @@
+name: vinxa-backend
+services:
+  backend:
+    build: .
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    environment:
+      SPRING_DATASOURCE_URL: ${DB_URL:-jdbc:postgresql://host.docker.internal:5432/vinxa}
+      SPRING_DATASOURCE_USERNAME: ${DB_USER:-vinxa}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
