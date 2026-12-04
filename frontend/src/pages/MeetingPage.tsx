@@ -27,7 +27,11 @@ export const MeetingPage = () => {
     try {
       const data = await api.getMeeting(id!);
       setMeeting(data);
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.response?.status === 404) {
+        navigate('/meetings', { replace: true });
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to load meeting');
     } finally {
       setLoading(false);
@@ -46,7 +50,9 @@ export const MeetingPage = () => {
         video: false,
       });
 
-      const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
+      const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)({
+        sampleRate: 16000,
+      });
       const analyzer = audioContext.createAnalyser();
       const source = audioContext.createMediaStreamSource(stream);
       source.connect(analyzer);
@@ -85,14 +91,20 @@ export const MeetingPage = () => {
         }
       };
 
-      const recorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
-      recorder.ondataavailable = (event) => {
-        if (webSocket.readyState === WebSocket.OPEN) {
-          webSocket.send(event.data);
+      const processor = audioContext.createScriptProcessor(4096, 1, 1);
+      processor.onaudioprocess = (event) => {
+        if (webSocket.readyState !== WebSocket.OPEN) return;
+        const input = event.inputBuffer.getChannelData(0);
+        const pcm = new ArrayBuffer(input.length * 2);
+        const view = new DataView(pcm);
+        for (let i = 0; i < input.length; i++) {
+          const sample = Math.max(-1, Math.min(1, input[i]));
+          view.setInt16(i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
         }
+        webSocket.send(pcm);
       };
-
-      recorder.start(100);
+      source.connect(processor);
+      processor.connect(audioContext.destination);
       setIsRecording(true);
 
       const timer = setInterval(() => {
@@ -103,7 +115,7 @@ export const MeetingPage = () => {
         stop: () => {
           clearInterval(levelInterval);
           clearInterval(timer);
-          recorder.stop();
+          processor.disconnect();
           stream.getTracks().forEach((track) => track.stop());
           audioContext.close();
         },

@@ -1,10 +1,14 @@
 package dev.vinxa.websocket;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
 import java.nio.ByteBuffer;
-import java.time.Instant;
 import java.util.UUID;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -15,20 +19,8 @@ import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.BinaryWebSocketHandler;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.deepgram.DeepgramClient;
-import com.deepgram.resources.listen.v1.types.ListenV1CloseStream;
-import com.deepgram.resources.listen.v1.types.ListenV1CloseStreamType;
-import com.deepgram.resources.listen.v1.websocket.V1ConnectOptions;
-import com.deepgram.resources.listen.v1.websocket.V1WebSocketClient;
-import com.deepgram.types.ListenV1Diarize;
-import com.deepgram.types.ListenV1Encoding;
-import com.deepgram.types.ListenV1InterimResults;
-import com.deepgram.types.ListenV1Language;
-import com.deepgram.types.ListenV1Model;
-import com.deepgram.types.ListenV1Punctuate;
-import com.deepgram.types.ListenV1SampleRate;
-import okio.ByteString;
 
 import dev.vinxa.entity.Meeting;
 import dev.vinxa.entity.TranscriptLine;
@@ -37,217 +29,213 @@ import dev.vinxa.repository.TranscriptLineRepository;
 
 @Component
 public class MeetingWebSocketHandler extends BinaryWebSocketHandler {
-
     private static final Logger logger = LoggerFactory.getLogger(MeetingWebSocketHandler.class);
     private final ObjectMapper objectMapper = new ObjectMapper();
-
     private final MeetingRepository meetingRepository;
     private final TranscriptLineRepository transcriptLineRepository;
-
-    // Session metadata: maps sessionId -> {meetingId, ownerId}
-    private final ConcurrentHashMap<String, SessionMetadata> sessionMetadata = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, V1WebSocketClient> deepgramSessions = new ConcurrentHashMap<>();
-    private final DeepgramClient deepgramClient;
+    private final HttpClient httpClient = HttpClient.newHttpClient();
+    private final ConcurrentHashMap<String, SessionMetadata> sessions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, WebSocket> speechmaticsSessions = new ConcurrentHashMap<>();
 
     public MeetingWebSocketHandler(MeetingRepository meetingRepository,
             TranscriptLineRepository transcriptLineRepository) {
         this.meetingRepository = meetingRepository;
         this.transcriptLineRepository = transcriptLineRepository;
-        this.deepgramClient = DeepgramClient.builder().build();
     }
 
     @Override
-    public void afterConnectionEstablished(WebSocketSession session) throws Exception {
-        logger.info("WebSocket connected: {}", session.getId());
-        // Session metadata will be set by the client on first message
-    }
-
-    @Override
-    protected void handleBinaryMessage(WebSocketSession session, BinaryMessage message) throws Exception {
-        SessionMetadata metadata = sessionMetadata.get(session.getId());
-        if (metadata == null) {
-            session.close(CloseStatus.SERVER_ERROR);
+    protected void handleBinaryMessage(WebSocketSession session, BinaryMessage message) {
+        SessionMetadata metadata = sessions.get(session.getId());
+        WebSocket speechmatics = speechmaticsSessions.get(session.getId());
+        if (metadata == null || speechmatics == null) {
             return;
         }
-
-        logger.debug("Received {} bytes from {}", message.getPayload().remaining(), session.getId());
         ByteBuffer payload = message.getPayload();
-        byte[] audioData = new byte[payload.remaining()];
-        payload.get(audioData);
-        V1WebSocketClient deepgram = deepgramSessions.get(session.getId());
-        if (deepgram != null) {
-            deepgram.sendMedia(ByteString.of(audioData));
-        }
+        byte[] audio = new byte[payload.remaining()];
+        payload.get(audio);
+        speechmatics.sendBinary(ByteBuffer.wrap(audio), true);
     }
 
     @Override
     protected void handleTextMessage(WebSocketSession session, TextMessage message) {
-        String type;
         try {
-            var payload = objectMapper.readTree(message.getPayload());
-            type = payload.path("type").asText();
+            JsonNode payload = objectMapper.readTree(message.getPayload());
+            String type = payload.path("type").asText();
+            if ("ready".equals(type)) {
+                String path = session.getUri().getPath();
+                UUID meetingId = UUID.fromString(path.substring(path.lastIndexOf('/') + 1));
+                sessions.put(session.getId(), new SessionMetadata(meetingId, "default-user"));
+                startSpeechmatics(session, meetingId);
+            } else if ("stop".equals(type)) {
+                WebSocket speechmatics = speechmaticsSessions.get(session.getId());
+                if (speechmatics != null) {
+                    speechmatics.sendText("{\"message\":\"EndOfStream\",\"last_seq_no\":0}", true);
+                }
+            }
         } catch (Exception e) {
-            logger.warn("Invalid WebSocket text message", e);
-            return;
-        }
-
-        if ("ready".equals(type)) {
-            String path = session.getUri() != null ? session.getUri().getPath() : "";
-            String[] parts = path.split("/");
-            UUID meetingId = UUID.fromString(parts[parts.length - 1]);
-            String ownerId = "default-user";
-            initializeSession(session, meetingId, ownerId);
-            startDeepgramSession(session, meetingId);
-            try {
-                session.sendMessage(new TextMessage("{\"type\":\"ready\"}"));
-            } catch (Exception ignored) {
-            }
-            return;
-        }
-
-        if ("stop".equals(type)) {
-            V1WebSocketClient deepgram = deepgramSessions.get(session.getId());
-            if (deepgram != null) {
-                deepgram.sendCloseStream(ListenV1CloseStream.builder()
-                        .type(ListenV1CloseStreamType.CLOSE_STREAM)
-                        .build());
-            }
+            logger.warn("Invalid meeting WebSocket message", e);
         }
     }
 
-    private void startDeepgramSession(WebSocketSession session, UUID meetingId) {
-        V1WebSocketClient deepgram = deepgramClient.listen().v1().v1WebSocket();
-        SessionMetadata metadata = sessionMetadata.get(session.getId());
-        if (metadata == null) {
+    private void startSpeechmatics(WebSocketSession browserSession, UUID meetingId) {
+        String apiKey = System.getenv("SPEECHMATICS_API_KEY");
+        if (apiKey == null || apiKey.isBlank()) {
+            sendBrowserError(browserSession, "Speechmatics API key is not configured");
             return;
         }
 
-        deepgram.onResults(results -> {
-            var channel = results.getChannel();
-            if (channel.getAlternatives().isEmpty()) {
+        try {
+            HttpRequest tokenRequest = HttpRequest.newBuilder(
+                    URI.create("https://mp.speechmatics.com/v1/api_keys?type=rt&region=eu"))
+                    .header("Authorization", "Bearer " + apiKey)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"ttl\":3600}"))
+                    .build();
+            HttpResponse<String> tokenResponse = httpClient.send(tokenRequest,
+                    HttpResponse.BodyHandlers.ofString());
+            if (tokenResponse.statusCode() != 200) {
+                sendBrowserError(browserSession, "Speechmatics authentication failed");
                 return;
             }
-            var alternative = channel.getAlternatives().get(0);
-            String text = alternative.getTranscript();
-            if (text == null || text.isBlank()) {
+            String jwt = objectMapper.readTree(tokenResponse.body()).path("key_value").asText();
+            if (jwt.isBlank()) {
+                sendBrowserError(browserSession, "Speechmatics authentication failed");
                 return;
             }
 
+            WebSocket speechmatics = httpClient.newWebSocketBuilder()
+                    .buildAsync(URI.create("wss://eu2.rt.speechmatics.com/v2?jwt=" + jwt),
+                            new WebSocket.Listener() {
+                        private final StringBuilder textBuffer = new StringBuilder();
+
+                        @Override
+                        public void onOpen(WebSocket webSocket) {
+                            webSocket.request(1);
+                            try {
+                                String start = """
+                                    {"message":"StartRecognition","audio_format":{"type":"raw","encoding":"pcm_s16le","sample_rate":16000},"transcription_config":{"language":"en","model":"enhanced","max_delay":0.7,"enable_partials":true,"diarization":"speaker"}}
+                                    """;
+                                webSocket.sendText(start, true);
+                                browserSession.sendMessage(new TextMessage("{\"type\":\"ready\"}"));
+                            } catch (Exception e) {
+                                logger.warn("Could not start Speechmatics recognition", e);
+                            }
+                        }
+
+                        @Override
+                        public CompletionStage<?> onText(WebSocket webSocket, CharSequence data,
+                                boolean last) {
+                            textBuffer.append(data);
+                            if (last) {
+                                handleSpeechmaticsMessage(browserSession, meetingId, textBuffer.toString());
+                                textBuffer.setLength(0);
+                            }
+                            webSocket.request(1);
+                            return null;
+                        }
+
+                        @Override
+                        public void onError(WebSocket webSocket, Throwable error) {
+                            logger.warn("Speechmatics WebSocket error", error);
+                            sendBrowserError(browserSession, "Speechmatics transcription unavailable");
+                        }
+
+                        @Override
+                        public CompletionStage<?> onClose(WebSocket webSocket, int statusCode,
+                                String reason) {
+                            speechmaticsSessions.remove(browserSession.getId());
+                            return null;
+                        }
+                    }).get();
+
+            speechmaticsSessions.put(browserSession.getId(), speechmatics);
+        } catch (Exception e) {
+            logger.warn("Could not connect to Speechmatics", e);
+            sendBrowserError(browserSession, "Speechmatics transcription unavailable");
+        }
+    }
+
+    private void handleSpeechmaticsMessage(WebSocketSession browserSession, UUID meetingId,
+            String json) {
+        try {
+            JsonNode payload = objectMapper.readTree(json);
+            String message = payload.path("message").asText();
+            if (!"AddTranscript".equals(message) && !"AddPartialTranscript".equals(message)) {
+                return;
+            }
+
+            StringBuilder transcript = new StringBuilder();
             String speaker = "Speaker";
-            if (!alternative.getWords().isEmpty()) {
-                var firstWord = alternative.getWords().get(0);
-                if (firstWord.getSpeaker().isPresent()) {
-                    speaker = "Speaker " + (firstWord.getSpeaker().get() + 1);
+            for (JsonNode result : payload.path("results")) {
+                JsonNode alternatives = result.path("alternatives");
+                if (alternatives.isArray() && !alternatives.isEmpty()) {
+                    JsonNode alternative = alternatives.get(0);
+                    String content = alternative.path("content").asText();
+                    if (!content.isBlank()) {
+                        transcript.append(content).append(" ");
+                    }
+                    String resultSpeaker = alternative.path("speaker").asText();
+                    if (!resultSpeaker.isBlank() && !"UU".equals(resultSpeaker)) {
+                        speaker = resultSpeaker;
+                    }
                 }
             }
 
-            UUID lineId = metadata.provisionalLineId;
-            boolean isFinal = results.getIsFinal().orElse(false)
-                    || results.getSpeechFinal().orElse(false);
-
+            String text = transcript.toString().trim();
+            if (text.isBlank()) {
+                return;
+            }
+            boolean isFinal = "AddTranscript".equals(message);
+            UUID lineId = isFinal ? UUID.randomUUID()
+                    : sessions.get(browserSession.getId()).provisionalLineId;
+            double timestamp = payload.path("start_time").asDouble(0);
             if (isFinal) {
-                lineId = UUID.randomUUID();
                 Meeting meeting = meetingRepository.findById(meetingId).orElse(null);
-                if (meeting == null) {
-                    return;
+                if (meeting != null) {
+                    TranscriptLine line = new TranscriptLine(meeting, speaker, text,
+                            (long) (timestamp * 1000));
+                    line.setId(lineId);
+                    transcriptLineRepository.save(line);
                 }
-                TranscriptLine saved = new TranscriptLine(
-                        meeting,
-                        speaker,
-                        text,
-                        (long) (results.getStart() * 1000));
-                saved.setId(lineId);
-                transcriptLineRepository.save(saved);
-                metadata.provisionalLineId = UUID.randomUUID();
+                sessions.get(browserSession.getId()).provisionalLineId = UUID.randomUUID();
             }
-
-            try {
-                var update = new TranscriptUpdateMessage(
-                        "transcriptUpdate", lineId, speaker, text,
-                        (long) (results.getStart() * 1000), isFinal);
-                String json = objectMapper.writeValueAsString(
-                        java.util.Map.of("type", "transcriptUpdate", "data", update));
-                session.sendMessage(new TextMessage(json));
-            } catch (Exception e) {
-                logger.warn("Could not send transcript update", e);
-            }
-        });
-
-        deepgram.onError(error -> logger.warn("Deepgram session error: {}", error.getMessage()));
-        deepgram.onErrorMessage(error -> logger.warn(
-                "Deepgram API error {}: {}", error.getVariant(), error.getDescription()));
-
-        try {
-            deepgram.connect(V1ConnectOptions.builder()
-                    .model(ListenV1Model.NOVA3)
-                    .encoding(ListenV1Encoding.OGG_OPUS)
-                    .sampleRate(ListenV1SampleRate.of(48000))
-                    .language(ListenV1Language.of("en"))
-                    .interimResults(ListenV1InterimResults.TRUE)
-                    .diarize(ListenV1Diarize.TRUE)
-                    .punctuate(ListenV1Punctuate.TRUE)
-                    .build())
-                    .get(10, TimeUnit.SECONDS);
-            deepgramSessions.put(session.getId(), deepgram);
+            TranscriptUpdateMessage update = new TranscriptUpdateMessage(
+                    "transcriptUpdate", lineId, speaker, text,
+                    (long) (timestamp * 1000), isFinal);
+            String response = objectMapper.writeValueAsString(
+                    java.util.Map.of("type", "transcriptUpdate", "data", update));
+            browserSession.sendMessage(new TextMessage(response));
         } catch (Exception e) {
-            logger.error("Could not connect to Deepgram", e);
-            try {
-                session.sendMessage(new TextMessage(
-                        "{\"type\":\"error\",\"message\":\"Transcription service unavailable\"}"));
-            } catch (Exception ignored) {
-            }
-            deepgram.close();
+            logger.warn("Could not process Speechmatics transcript", e);
+        }
+    }
+
+    private void sendBrowserError(WebSocketSession session, String text) {
+        try {
+            session.sendMessage(new TextMessage(objectMapper.writeValueAsString(
+                    java.util.Map.of("type", "error", "message", text))));
+        } catch (Exception ignored) {
         }
     }
 
     @Override
-    public void handleTransportError(WebSocketSession session, Throwable exception) throws Exception {
-        logger.error("WebSocket transport error for session {}: ", session.getId(), exception);
-        sessionMetadata.remove(session.getId());
-    }
-
-    @Override
-    public void afterConnectionClosed(WebSocketSession session, CloseStatus closeStatus) throws Exception {
-        logger.info("WebSocket closed: {} with status {}", session.getId(), closeStatus);
-        V1WebSocketClient deepgram = deepgramSessions.remove(session.getId());
-        if (deepgram != null) {
-            deepgram.close();
+    public void afterConnectionClosed(WebSocketSession session, CloseStatus closeStatus) {
+        WebSocket speechmatics = speechmaticsSessions.remove(session.getId());
+        if (speechmatics != null) {
+            speechmatics.sendText("{\"message\":\"EndOfStream\",\"last_seq_no\":0}", true);
         }
-        SessionMetadata metadata = sessionMetadata.remove(session.getId());
+        SessionMetadata metadata = sessions.remove(session.getId());
         if (metadata != null) {
-            Meeting meeting = meetingRepository.findById(metadata.meetingId).orElse(null);
-            if (meeting != null) {
+            meetingRepository.findById(metadata.meetingId).ifPresent(meeting -> {
                 meeting.setTranscriptComplete(true);
                 meetingRepository.save(meeting);
-            }
+            });
         }
     }
 
-    // Helper method to initialize a session
-    public void initializeSession(WebSocketSession session, UUID meetingId, String ownerId) {
-        sessionMetadata.put(session.getId(), new SessionMetadata(meetingId, ownerId));
-    }
-
-    // Helper method to add a transcript line
-    public void addTranscriptLine(UUID meetingId, String speaker, String text, Long timestampMs) {
-        Meeting meeting = meetingRepository.findById(meetingId).orElse(null);
-        if (meeting != null) {
-            TranscriptLine line = new TranscriptLine(meeting, speaker, text, timestampMs);
-            transcriptLineRepository.save(line);
-        }
-    }
-
-    // Helper method to send transcript update to a session
-    public void sendTranscriptUpdate(WebSocketSession session, TranscriptUpdateMessage update)
-            throws Exception {
-        String json = objectMapper.writeValueAsString(update);
-        session.sendMessage(new TextMessage(json));
-    }
-
-    // Inner class for session metadata
     private static class SessionMetadata {
-        UUID meetingId;
-        String ownerId;
+        final UUID meetingId;
+        final String ownerId;
         UUID provisionalLineId = UUID.randomUUID();
 
         SessionMetadata(UUID meetingId, String ownerId) {
@@ -256,82 +244,29 @@ public class MeetingWebSocketHandler extends BinaryWebSocketHandler {
         }
     }
 
-    // DTO for transcript updates
     public static class TranscriptUpdateMessage {
-        private String type;
-        private UUID lineId;
-        private String speaker;
-        private String text;
-        private Long timestampMs;
-        private Boolean isFinal;
+        private final String type;
+        private final UUID id;
+        private final String speaker;
+        private final String text;
+        private final Long timestamp;
+        private final Boolean isFinal;
 
-        public TranscriptUpdateMessage() {
-        }
-
-        public TranscriptUpdateMessage(String type, UUID lineId, String speaker, String text,
-                Long timestampMs, Boolean isFinal) {
+        public TranscriptUpdateMessage(String type, UUID id, String speaker, String text,
+                Long timestamp, Boolean isFinal) {
             this.type = type;
-            this.lineId = lineId;
+            this.id = id;
             this.speaker = speaker;
             this.text = text;
-            this.timestampMs = timestampMs;
+            this.timestamp = timestamp;
             this.isFinal = isFinal;
         }
 
-        public String getType() {
-            return type;
-        }
-
-        public void setType(String type) {
-            this.type = type;
-        }
-
-        public UUID getLineId() {
-            return lineId;
-        }
-
-        public UUID getId() {
-            return lineId;
-        }
-
-        public void setLineId(UUID lineId) {
-            this.lineId = lineId;
-        }
-
-        public String getSpeaker() {
-            return speaker;
-        }
-
-        public void setSpeaker(String speaker) {
-            this.speaker = speaker;
-        }
-
-        public String getText() {
-            return text;
-        }
-
-        public void setText(String text) {
-            this.text = text;
-        }
-
-        public Long getTimestampMs() {
-            return timestampMs;
-        }
-
-        public Long getTimestamp() {
-            return timestampMs;
-        }
-
-        public void setTimestampMs(Long timestampMs) {
-            this.timestampMs = timestampMs;
-        }
-
-        public Boolean getIsFinal() {
-            return isFinal;
-        }
-
-        public void setIsFinal(Boolean isFinal) {
-            this.isFinal = isFinal;
-        }
+        public String getType() { return type; }
+        public UUID getId() { return id; }
+        public String getSpeaker() { return speaker; }
+        public String getText() { return text; }
+        public Long getTimestamp() { return timestamp; }
+        public Boolean getIsFinal() { return isFinal; }
     }
 }
