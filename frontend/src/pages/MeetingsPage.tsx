@@ -10,6 +10,21 @@ export const MeetingsPage = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [joinToken, setJoinToken] = useState('');
+
+  const meetNow = async () => {
+    try {
+      const room = await api.createCallRoom();
+      navigate(`/call/${room.inviteToken}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create call');
+    }
+  };
+
+  const joinCall = () => {
+    const token = joinToken.trim().split('/').pop();
+    if (token) navigate(`/call/${token}`);
+  };
 
   useEffect(() => {
     loadMeetings();
@@ -40,9 +55,15 @@ export const MeetingsPage = () => {
     <div className="meetings-page container">
       <div className="page-header">
         <h1>Meetings</h1>
-        <button className="btn btn-primary" onClick={() => navigate('/meetings/new')}>
-          New Meeting
-        </button>
+        <div className="call-actions">
+          <button className="btn btn-primary" onClick={meetNow}>Meet now</button>
+          <button className="btn btn-secondary" onClick={() => navigate('/meetings/new')}>New meeting</button>
+        </div>
+      </div>
+      <div className="join-call panel">
+        <input value={joinToken} onChange={e => setJoinToken(e.target.value)}
+          placeholder="Paste Vinxa invite link or room code" />
+        <button className="btn btn-primary" onClick={joinCall}>Join with link</button>
       </div>
 
       <div className="search-box">

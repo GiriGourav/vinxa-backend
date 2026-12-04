@@ -7,6 +7,8 @@ import { MeetingPage } from './pages/MeetingPage';
 import { SharedNotesPage } from './pages/SharedNotesPage';
 import { LoginPage } from './pages/LoginPage';
 import { SecuritySettingsPage } from './pages/SecuritySettingsPage';
+import { CallLobbyPage } from './pages/CallLobbyPage';
+import { CallRoomPage } from './pages/CallRoomPage';
 import './App.css';
 
 function App() {
@@ -23,6 +25,8 @@ function App() {
             <Route path="/shared/:token" element={<SharedNotesPage />} />
             <Route path="/login" element={<LoginPage />} />
             <Route path="/settings/security" element={<SecuritySettingsPage />} />
+            <Route path="/call/:token" element={<CallLobbyPage />} />
+            <Route path="/call/:token/room" element={<CallRoomPage />} />
           </Routes>
         </main>
       </div>

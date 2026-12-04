@@ -44,6 +44,16 @@ class VinxaAPI {
     await this.api.delete(`/meetings/${id}`);
   }
 
+  async createCallRoom(): Promise<{ roomId: string; inviteToken: string; expiresAt: string }> {
+    const response = await this.api.post('/calls');
+    return response.data;
+  }
+
+  async getCallRoom(token: string): Promise<{ roomId: string; inviteToken: string; expiresAt: string }> {
+    const response = await this.api.get(`/calls/${encodeURIComponent(token)}`);
+    return response.data;
+  }
+
   // ============ Transcripts ============
   async saveTranscriptLine(
     meetingId: string,
