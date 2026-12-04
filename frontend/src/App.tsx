@@ -1,0 +1,34 @@
+import { BrowserRouter as Router, Routes, Route } from 'react-router-dom';
+import { Navigation } from './components/Navigation';
+import { HomePage } from './pages/HomePage';
+import { MeetingsPage } from './pages/MeetingsPage';
+import { NewMeetingPage } from './pages/NewMeetingPage';
+import { MeetingPage } from './pages/MeetingPage';
+import { SharedNotesPage } from './pages/SharedNotesPage';
+import { LoginPage } from './pages/LoginPage';
+import { SecuritySettingsPage } from './pages/SecuritySettingsPage';
+import './App.css';
+
+function App() {
+  return (
+    <Router>
+      <div className="app">
+        <Navigation />
+        <main className="main-content">
+          <Routes>
+            <Route path="/" element={<HomePage />} />
+            <Route path="/meetings" element={<MeetingsPage />} />
+            <Route path="/meetings/new" element={<NewMeetingPage />} />
+            <Route path="/meetings/:id" element={<MeetingPage />} />
+            <Route path="/shared/:token" element={<SharedNotesPage />} />
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="/settings/security" element={<SecuritySettingsPage />} />
+          </Routes>
+        </main>
+      </div>
+    </Router>
+  );
+}
+
+export default App;
+
