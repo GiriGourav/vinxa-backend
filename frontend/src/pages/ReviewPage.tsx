@@ -110,6 +110,19 @@ export const ReviewPage = () => {
     }
   };
 
+  const handleGenerateNotes = async () => {
+    try {
+      setLoading(true);
+      const generated = await api.generateNotes(id!);
+      setNotes(generated);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to generate notes');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const getSourceText = (sourceId?: string): TranscriptLine | null => {
     if (!sourceId || !meeting) return null;
     return meeting.transcriptLines?.find((line) => line.id === sourceId) || null;
@@ -153,6 +166,9 @@ export const ReviewPage = () => {
             </p>
           </div>
           <div className="header-actions">
+            <button className="btn btn-primary" onClick={handleGenerateNotes}>
+              Generate notes with OpenAI
+            </button>
             <button className="btn btn-primary" onClick={handleExportMarkdown}>
               📄 Export Markdown
             </button>

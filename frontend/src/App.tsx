@@ -4,6 +4,7 @@ import { HomePage } from './pages/HomePage';
 import { MeetingsPage } from './pages/MeetingsPage';
 import { NewMeetingPage } from './pages/NewMeetingPage';
 import { MeetingPage } from './pages/MeetingPage';
+import { ReviewPage } from './pages/ReviewPage';
 import { SharedNotesPage } from './pages/SharedNotesPage';
 import { LoginPage } from './pages/LoginPage';
 import { SecuritySettingsPage } from './pages/SecuritySettingsPage';
@@ -22,6 +23,7 @@ function App() {
             <Route path="/meetings" element={<MeetingsPage />} />
             <Route path="/meetings/new" element={<NewMeetingPage />} />
             <Route path="/meetings/:id" element={<MeetingPage />} />
+            <Route path="/meetings/:id/review" element={<ReviewPage />} />
             <Route path="/shared/:token" element={<SharedNotesPage />} />
             <Route path="/login" element={<LoginPage />} />
             <Route path="/settings/security" element={<SecuritySettingsPage />} />

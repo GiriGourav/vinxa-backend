@@ -9,9 +9,9 @@ export const CallRoomPage = () => {
   const navigate = useNavigate();
   const localVideo = useRef<HTMLVideoElement>(null);
   const remoteVideo = useRef<HTMLVideoElement>(null);
-  const socketRef = useRef<WebSocket>();
-  const peerRef = useRef<Peer>();
-  const streamRef = useRef<MediaStream>();
+  const socketRef = useRef<WebSocket | null>(null);
+  const peerRef = useRef<Peer | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const participantId = useRef(crypto.randomUUID());
   const initiatedOffer = useRef(false);
   const [status, setStatus] = useState('Connecting');
@@ -32,17 +32,30 @@ export const CallRoomPage = () => {
         const ws = new WebSocket(`${apiHost}//${window.location.host}/ws/calls/${token}`);
         socketRef.current = ws;
 
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: sessionStorage.getItem('vinxa-call-camera-off') !== 'true',
-          audio: sessionStorage.getItem('vinxa-call-mic-off') !== 'true',
-        });
-        streamRef.current = stream;
-        if (localVideo.current) localVideo.current.srcObject = stream;
+        let stream: MediaStream | null = null;
+        if (navigator.mediaDevices?.getUserMedia) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: sessionStorage.getItem('vinxa-call-camera-off') !== 'true',
+              audio: sessionStorage.getItem('vinxa-call-mic-off') !== 'true',
+            });
+            streamRef.current = stream;
+            if (localVideo.current) localVideo.current.srcObject = stream;
+          } catch (mediaError) {
+            if (!disposed) {
+              setError(mediaError instanceof Error
+                ? `Media unavailable: ${mediaError.message}`
+                : 'Media unavailable');
+            }
+          }
+        } else {
+          setError('Camera and microphone are unavailable in this browser.');
+        }
 
         const iceServers: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }];
         const peer = new RTCPeerConnection({ iceServers });
         peerRef.current = peer;
-        stream.getTracks().forEach(track => peer.addTrack(track, stream));
+        stream?.getTracks().forEach(track => peer.addTrack(track, stream));
         peer.ontrack = event => {
           if (remoteVideo.current) remoteVideo.current.srcObject = event.streams[0];
         };
@@ -63,7 +76,10 @@ export const CallRoomPage = () => {
             setError(payload.message);
           } else if (payload.type === 'participants') {
             setParticipants(payload.participants);
-            if (payload.participants.length === 2 && !initiatedOffer.current) {
+            const self = payload.participants.find(
+              (participant: {participantId:string}) => participant.participantId === participantId.current
+            );
+            if (payload.participants.length === 2 && self && !self.host && !initiatedOffer.current) {
               initiatedOffer.current = true;
               const offer = await peer.createOffer();
               await peer.setLocalDescription(offer);
@@ -142,6 +158,9 @@ export const CallRoomPage = () => {
     navigate('/meetings');
   };
 
+  const localName = sessionStorage.getItem('vinxa-call-name') || 'Guest';
+  const remoteName = participants.find(p => p.participantId !== participantId.current)?.displayName || 'Waiting';
+
   return (
     <div className="call-room">
       {error && <div className="error-banner call-error">{error}</div>}
@@ -149,10 +168,13 @@ export const CallRoomPage = () => {
         <div className="room-full panel"><h1>Room full</h1><button className="btn btn-primary" onClick={() => navigate('/meetings')}>Return</button></div>
       ) : (
         <>
-          <header className="call-status"><span>{status}</span><span>{participants.length + 1}/2 participants</span></header>
+          <header className="call-status">
+            <span>{status}</span>
+            <span>{Math.max(1, participants.length)}/2 participants</span>
+          </header>
           <main className="call-grid">
-            <div className="video-tile local"><video ref={localVideo} autoPlay muted playsInline /><span>You</span></div>
-            <div className="video-tile remote"><video ref={remoteVideo} autoPlay playsInline /><span>Guest</span></div>
+            <div className="video-tile local"><video ref={localVideo} autoPlay muted playsInline /><span>{localName}</span></div>
+            <div className="video-tile remote"><video ref={remoteVideo} autoPlay playsInline /><span>{remoteName}</span></div>
           </main>
           {chatOpen && (
             <aside className="call-chat panel">

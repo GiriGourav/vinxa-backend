@@ -12,11 +12,11 @@ export const MeetingPage = () => {
   const [error, setError] = useState<string | null>(null);
   const [consentMicrophone, setConsentMicrophone] = useState(false);
   const [consentDeepgram, setConsentDeepgram] = useState(false);
-  const [consentOpenAI, setConsentOpenAI] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const [recordingTime, setRecordingTime] = useState(0);
   const [liveTranscript, setLiveTranscript] = useState<any[]>([]);
+  const [speakerLabel, setSpeakerLabel] = useState('Speaker 1');
 
   useEffect(() => {
     if (!id) return;
@@ -39,8 +39,8 @@ export const MeetingPage = () => {
   };
 
   const handleStartRecording = async () => {
-    if (!consentMicrophone || !consentDeepgram || !consentOpenAI) {
-      setError('Please check all consent boxes before recording');
+    if (!consentMicrophone || !consentDeepgram) {
+      setError('Please check microphone and browser speech consent');
       return;
     }
 
@@ -49,6 +49,71 @@ export const MeetingPage = () => {
         audio: true,
         video: false,
       });
+
+      const SpeechRecognitionConstructor =
+        (window as any).SpeechRecognition ||
+        (window as any).webkitSpeechRecognition;
+      if (!SpeechRecognitionConstructor) {
+        stream.getTracks().forEach(track => track.stop());
+        setError('Browser speech-to-text is not supported here. Use Chrome or Edge.');
+        return;
+      }
+
+      const recognition = new SpeechRecognitionConstructor();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = 'en-US';
+      recognition.onresult = (event: any) => {
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const result = event.results[i];
+          const text = result[0]?.transcript?.trim();
+          if (!text) continue;
+          if (result.isFinal) {
+            const lineId = crypto.randomUUID();
+            const timestamp = recordingTime * 1000;
+            const finalLine = {
+              id: lineId,
+              speaker: speakerLabel,
+              text,
+              timestamp,
+              isFinal: true,
+            };
+            setLiveTranscript(prev => [...prev, finalLine]);
+            api.saveTranscriptLine(id!, {
+              id: lineId,
+              speaker: speakerLabel,
+              text,
+              timestamp,
+              isFinal: true,
+            } as any).catch((saveError) => {
+              setError(saveError instanceof Error
+                ? `Transcript not saved: ${saveError.message}`
+                : 'Transcript not saved');
+            });
+          } else {
+            interim += `${text} `;
+          }
+        }
+        if (interim) {
+          setLiveTranscript(prev => {
+            const existing = prev.filter(line => line.isFinal);
+            return [...existing, {
+              id: 'browser-interim',
+              speaker: 'Live',
+              text: interim.trim(),
+              timestamp: recordingTime * 1000,
+              isFinal: false,
+            }];
+          });
+        }
+      };
+      recognition.onerror = (event: any) => {
+        setError(event.error === 'not-allowed'
+          ? 'Speech recognition permission was denied.'
+          : `Speech recognition unavailable: ${event.error}`);
+      };
+      recognition.start();
 
       const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)({
         sampleRate: 16000,
@@ -64,47 +129,6 @@ export const MeetingPage = () => {
         setMicLevel(Math.min(100, (avg / 255) * 100));
       }, 100);
 
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws/meetings/${id}`;
-      const webSocket = new WebSocket(wsUrl);
-
-      webSocket.onopen = () => {
-        webSocket.send(JSON.stringify({ type: 'ready' }));
-      };
-
-      webSocket.onmessage = (event) => {
-        try {
-          const message = JSON.parse(event.data);
-          if (message.type === 'transcriptUpdate') {
-            setLiveTranscript((prev) => {
-              const idx = prev.findIndex((l) => l.id === message.data.id);
-              if (idx >= 0) {
-                prev[idx] = message.data;
-              } else {
-                prev.push(message.data);
-              }
-              return [...prev];
-            });
-          }
-        } catch (e) {
-          console.error('WebSocket message error:', e);
-        }
-      };
-
-      const processor = audioContext.createScriptProcessor(4096, 1, 1);
-      processor.onaudioprocess = (event) => {
-        if (webSocket.readyState !== WebSocket.OPEN) return;
-        const input = event.inputBuffer.getChannelData(0);
-        const pcm = new ArrayBuffer(input.length * 2);
-        const view = new DataView(pcm);
-        for (let i = 0; i < input.length; i++) {
-          const sample = Math.max(-1, Math.min(1, input[i]));
-          view.setInt16(i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
-        }
-        webSocket.send(pcm);
-      };
-      source.connect(processor);
-      processor.connect(audioContext.destination);
       setIsRecording(true);
 
       const timer = setInterval(() => {
@@ -115,11 +139,10 @@ export const MeetingPage = () => {
         stop: () => {
           clearInterval(levelInterval);
           clearInterval(timer);
-          processor.disconnect();
+          recognition.stop();
           stream.getTracks().forEach((track) => track.stop());
           audioContext.close();
         },
-        ws: webSocket,
       };
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to start recording');
@@ -130,10 +153,6 @@ export const MeetingPage = () => {
     if ((window as any).__recordingCleanup) {
       const cleanup = (window as any).__recordingCleanup;
       cleanup.stop();
-      if (cleanup.ws) {
-        cleanup.ws.send(JSON.stringify({ type: 'stop' }));
-        cleanup.ws.close();
-      }
     }
 
     setIsRecording(false);
@@ -192,27 +211,15 @@ export const MeetingPage = () => {
                     checked={consentDeepgram}
                     onChange={(e) => setConsentDeepgram(e.target.checked)}
                   />
-                  I consent to Deepgram processing
+                  I consent to browser speech recognition
                 </label>
-                <p className="consent-help">Deepgram converts your speech to text</p>
-              </div>
-
-              <div className="consent-group">
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={consentOpenAI}
-                    onChange={(e) => setConsentOpenAI(e.target.checked)}
-                  />
-                  I consent to OpenAI processing
-                </label>
-                <p className="consent-help">OpenAI creates summaries and action items</p>
+                <p className="consent-help">Chrome or Edge converts speech locally in the browser</p>
               </div>
 
               <button
                 className="btn btn-primary btn-lg"
                 onClick={handleStartRecording}
-                disabled={!consentMicrophone || !consentDeepgram || !consentOpenAI}
+                disabled={!consentMicrophone || !consentDeepgram}
               >
                 Start Recording
               </button>
@@ -226,6 +233,15 @@ export const MeetingPage = () => {
                 </div>
                 <div className="timer">{formatTime(recordingTime)}</div>
               </div>
+
+              <label className="speaker-label-control">
+                Speaking now
+                <select value={speakerLabel} onChange={(event) => setSpeakerLabel(event.target.value)}>
+                  <option value="Speaker 1">Speaker 1</option>
+                  <option value="Speaker 2">Speaker 2</option>
+                  <option value="Gourav">Gourav</option>
+                </select>
+              </label>
 
               <div className="level-meter">
                 <div className="level-label">Microphone Level</div>
@@ -258,6 +274,13 @@ export const MeetingPage = () => {
                 onClick={handleStopRecording}
               >
                 Stop Recording
+              </button>
+              <button
+                className="btn btn-secondary"
+                onClick={() => navigate(`/meetings/${id}/review`)}
+                type="button"
+              >
+                Review transcript
               </button>
             </div>
           )}
